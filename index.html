@@ -1,0 +1,165 @@
+// ==========================
+// Secure Reverse Web Proxy
+// ==========================
+// GitHub-friendly: commit this file + package.json + README.md
+// Then deploy to Heroku, Render, Fly.io, Vercel, etc.
+// ==========================
+
+/**
+ * Express-based reverse proxy with extras:
+ * - target selection via env (TARGET_URL)
+ * - path prefix (/proxy -> TARGET_URL)
+ * - optional Basic Auth (PROXY_USER/PROXY_PASS)
+ * - rate limiting, CORS, Helmet, logging
+ * - graceful shutdown
+ *
+ * ⚠️ For educational/dev use. Don’t use it for mischief.
+ */
+
+// ----------- Config -----------
+const CONFIG = {
+  PORT: parseInt(process.env.PORT || '8080', 10),
+  TARGET_URL: process.env.TARGET_URL || 'https://httpbin.org',
+  PREFIX: process.env.PREFIX || '/proxy',
+  ENABLE_AUTH: !!(process.env.PROXY_USER && process.env.PROXY_PASS),
+  RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10),
+  RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX || '120', 10),
+  ALLOW_ORIGIN: process.env.ALLOW_ORIGIN || '*',
+  TIMEOUT_MS: parseInt(process.env.TIMEOUT_MS || '15000', 10),
+};
+
+const express = require('express');
+const { createProxyMiddleware } = require('http-proxy-middleware');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+const basicAuth = require('express-basic-auth');
+const cors = require('cors');
+const http = require('http');
+
+const app = express();
+app.enable('trust proxy');
+
+app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(morgan(':remote-addr :method :url :status :res[content-length] - :response-time ms'));
+app.use(cors({
+  origin: (origin, cb) => cb(null, CONFIG.ALLOW_ORIGIN === '*' ? true : origin === CONFIG.ALLOW_ORIGIN),
+  credentials: true,
+}));
+app.use(rateLimit({
+  windowMs: CONFIG.RATE_LIMIT_WINDOW_MS,
+  max: CONFIG.RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+}));
+
+if (CONFIG.ENABLE_AUTH) {
+  app.use(basicAuth({
+    users: { [process.env.PROXY_USER]: process.env.PROXY_PASS },
+    challenge: true,
+    realm: 'proxy',
+  }));
+}
+
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, target: CONFIG.TARGET_URL, prefix: CONFIG.PREFIX, now: new Date().toISOString() });
+});
+
+app.get('/', (_req, res) => {
+  res.type('text/plain').send([
+    'Reverse Proxy is alive! 🦊',
+    `Target: ${CONFIG.TARGET_URL}`,
+    `Prefix: ${CONFIG.PREFIX}`,
+    '',
+    'Try:',
+    `  GET ${CONFIG.PREFIX}/get`,
+    `  POST ${CONFIG.PREFIX}/anything`,
+  ].join('\n'));
+});
+
+const proxy = createProxyMiddleware({
+  target: CONFIG.TARGET_URL,
+  changeOrigin: true,
+  secure: true,
+  ws: true,
+  proxyTimeout: CONFIG.TIMEOUT_MS,
+  timeout: CONFIG.TIMEOUT_MS,
+  onProxyReq: (proxyReq, req) => {
+    proxyReq.setHeader('X-Forwarded-Proto', req.protocol);
+    proxyReq.setHeader('X-Forwarded-For', req.ip);
+    proxyReq.setHeader('X-Forwarded-Host', req.get('host'));
+  },
+  pathRewrite: (path) => {
+    if (path.startsWith(CONFIG.PREFIX)) {
+      return path.slice(CONFIG.PREFIX.length) || '/';
+    }
+    return path;
+  },
+  onError: (err, req, res) => {
+    console.error('Proxy error:', err.message);
+    if (!res.headersSent) res.status(502).json({ error: 'Bad gateway', detail: err.message });
+  },
+});
+
+app.use(CONFIG.PREFIX, proxy);
+
+const server = http.createServer(app);
+server.setTimeout(CONFIG.TIMEOUT_MS);
+server.listen(CONFIG.PORT, () => {
+  console.log(`\n🚦 Reverse proxy listening on http://localhost:${CONFIG.PORT}`);
+  console.log(`→ Forwarding ${CONFIG.PREFIX}/* → ${CONFIG.TARGET_URL}`);
+  if (CONFIG.ENABLE_AUTH) console.log('🔒 Basic Auth enabled');
+});
+
+const shutdown = (signal) => {
+  console.log(`\n${signal} received, shutting down…`);
+  server.close(() => {
+    console.log('HTTP server closed. Bye!');
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 5000).unref();
+};
+['SIGINT', 'SIGTERM'].forEach(s => process.on(s, () => shutdown(s)));
+
+// ----------- package.json (example) -----------
+// {
+//   "name": "reverse-proxy",
+//   "version": "1.0.0",
+//   "main": "proxy.js",
+//   "scripts": { "start": "node proxy.js" },
+//   "dependencies": {
+//     "cors": "^2.8.5",
+//     "express": "^4.18.2",
+//     "express-basic-auth": "^1.2.1",
+//     "express-rate-limit": "^7.0.0",
+//     "helmet": "^7.0.0",
+//     "http-proxy-middleware": "^2.0.6",
+//     "morgan": "^1.10.0"
+//   }
+// }
+
+// ----------- README.md (sketch) -----------
+// # Reverse Proxy
+//
+// Simple secure reverse proxy for dev / CORS / testing.
+//
+// ## Usage
+// ```bash
+// git clone <your-repo>
+// cd reverse-proxy
+// npm install
+// TARGET_URL=https://httpbin.org npm start
+// ```
+//
+// Visit http://localhost:8080/proxy/get
+//
+// ## Deploy
+// Push to GitHub, connect to Heroku/Render/Vercel/Fly.io.
+//
+// ## Config vars
+// - PORT
+// - TARGET_URL
+// - PREFIX
+// - PROXY_USER / PROXY_PASS
+// - ALLOW_ORIGIN
+// - RATE_LIMIT_WINDOW_MS / RATE_LIMIT_MAX
